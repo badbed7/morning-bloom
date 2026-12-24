@@ -316,6 +316,7 @@ class GardenInterface(unittest.TestCase):
         scroll = self.window.pages.widget(SHOP_PAGE).findChild(QScrollArea)
         for side in (320, 384, 520):
             self.window.setFixedSize(side, side)
+            self.app.processEvents()  # Leaving the large view moves the catalog back into the shop.
             for picker in (self.window.theme_picker, self.window.skin_picker):
                 self.app.processEvents()
                 scroll.ensureWidgetVisible(picker, 0, 0)

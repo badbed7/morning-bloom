@@ -48,7 +48,8 @@ def main():
         run(*common, '--onedir', '--name', 'MorningBloomGame', '--paths', 'python',
             '--collect-submodules', 'truststore', '--copy-metadata', 'truststore',
             '--add-data', str(ROOT / 'assets/fonts') + ';assets/fonts',
-            '--add-data', str(ROOT / 'assets/catalog') + ';assets/catalog', *google_args,
+            '--add-data', str(ROOT / 'assets/catalog') + ';assets/catalog',
+            '--add-data', str(ROOT / 'assets/textures') + ';assets/textures', *google_args,
             'release/game_entry.py')
     run(*common, '--onefile', '--name', 'MorningBloom', '--paths', 'release',
         '--collect-submodules', 'truststore', '--copy-metadata', 'truststore',

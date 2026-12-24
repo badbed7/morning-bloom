@@ -8,7 +8,7 @@ from concurrent.futures import Future
 from threading import Thread
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QLockFile, QPointF, QRectF, QStandardPaths, Qt, QTimer
+from PySide6.QtCore import QEvent, QLockFile, QPointF, QRectF, QSize, QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -54,10 +54,16 @@ from .plant_catalog import MYSTERY_SEED_SUMMARY
 from .random_seed_probabilities import RandomSeedProbabilities
 from .storage import SaveError, Store, migrate
 from .update_client import UpdateClient
+from .workbench import (
+    LARGE_DEFAULT, LARGE_MINIMUM, PAPER_TEXTURE, CareButton, MenuBar, paint_windowsill, resize_edges,
+    tool_icon, with_particle,
+)
 
 POT_PAGE, SHOP_PAGE, GARDEN_PAGE, SETTINGS_PAGE = range(4)
+CATALOG_PAGE = 4  # Large view only; the compact view keeps the catalog at the end of the shop.
 MAIN_PAGE_NAMES = ('화분', '상점', '정원')
 CLOUD_AUTO_BACKUP_MS = 5 * 60 * 1000
+QWIDGETSIZE_MAX = (1 << 24) - 1  # Qt's "no maximum" value; PySide6 does not export it.
 
 
 def format_duration(seconds):
@@ -104,6 +110,7 @@ class Flower(QWidget):
         self.garden = garden
         self.phase = 0
         self.drops = 0
+        self.scene = False
         self.setFixedHeight(112)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.timer = QTimer(self)
@@ -113,6 +120,12 @@ class Flower(QWidget):
     def set_window_side(self, side):
         """Keep scene scale stable while status and notification text changes."""
         target = round(max(112, min(200, 112 + (side - 320) * .625)))
+        if self.height() != target:
+            self.setFixedHeight(target)
+
+    def set_large_window(self, window_height):
+        """Leave room for the menu and every care control below the scene."""
+        target = max(140, min(480, window_height - 500))
         if self.height() != target:
             self.setFixedHeight(target)
 
@@ -132,12 +145,20 @@ class Flower(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        scale = min(self.width() / 380, self.height() / 180)
-        painter.translate((self.width() - 380 * scale) / 2, 0)
+        height = self.height() - (18 if self.scene else 0)
+        headroom = 14 if self.scene else 0  # Tall blooms reach the top of the 180-unit scene.
+        scale = min(self.width() / 380, height / (180 + headroom))
+        if self.scene:
+            paint_windowsill(painter, QRectF(self.rect()), (headroom + 138) * scale)
+        painter.translate((self.width() - 380 * scale) / 2, headroom * scale)
         painter.scale(scale, scale)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor('#e4e6d2'))
-        painter.drawEllipse(QRectF(75, 144, 230, 24))
+        if self.scene:
+            painter.setBrush(QColor(92, 58, 30, 70))
+            painter.drawEllipse(QRectF(132, 153, 116, 14))
+        else:
+            painter.setBrush(QColor('#e4e6d2'))
+            painter.drawEllipse(QRectF(75, 144, 230, 24))
         paint_potted_flower(
             painter, self.garden.definition, stage=self.garden.stage,
             phase=0 if self.garden.vacation else self.phase,
@@ -192,10 +213,13 @@ class Window(QWidget):
         self.setWindowIcon(daisy_icon())
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinimizeButtonHint)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, garden.settings['topmost'])
-        self._set_responsive_square()
+        self._large_layout = None
+        self._compact, self._large_size = self._load_view_state()
         self._set_style()
         self._build_ui()
-        self.flower.set_window_side(min(self.width(), self.height()))
+        self._resize_edges = resize_edges(self)
+        self._apply_window_size()
+        self._sync_layout()
         self._place_window()
         self._normal_position = self.pos()
         self.setWindowOpacity(garden.settings['opacity'])
@@ -220,19 +244,124 @@ class Window(QWidget):
             self.cloud_start.start(0)
         self.refresh()
 
-    def _set_responsive_square(self):
-        saved_position = QPointF(
-            self.garden.settings['x'],
-            self.garden.settings['y'],
-        ).toPoint()
-        screen = QApplication.screenAt(saved_position) or QApplication.primaryScreen()
-        width = screen.availableGeometry().width() if screen else 1920
-        side = max(320, min(520, round(width * .2)))
-        self.setFixedSize(side, side)
+    def _saved_screen_area(self):
+        position = QPointF(self.garden.settings['x'], self.garden.settings['y']).toPoint()
+        screen = QApplication.screenAt(position) or QApplication.primaryScreen()
+        return screen.availableGeometry() if screen else None
+
+    def _view_state_path(self):
+        """Window size is a per-PC preference, so it stays out of the garden save and its cloud backup."""
+        path = getattr(self.store, 'path', None)
+        return path.with_name('window-view.json') if path is not None else None
+
+    def _load_view_state(self):
+        try:
+            state = json.loads(self._view_state_path().read_text(encoding='utf-8'))
+            compact, width, height = state['compact'], state['width'], state['height']
+            if type(compact) is bool and type(width) is int and type(height) is int:
+                return compact, QSize(width, height).expandedTo(LARGE_MINIMUM)
+        except (AttributeError, OSError, ValueError, KeyError, TypeError):
+            pass
+        return False, LARGE_DEFAULT
+
+    def _save_view_state(self):
+        path = self._view_state_path()
+        if path is None:
+            return
+        state = dict(compact=self._compact, width=self._large_size.width(), height=self._large_size.height())
+        try:
+            path.write_text(json.dumps(state), encoding='utf-8')
+        except OSError:
+            pass
+
+    def _large_view_fits(self, area=None):
+        area = area or self._saved_screen_area()
+        return area is None or (area.width() >= LARGE_MINIMUM.width() and area.height() >= LARGE_MINIMUM.height())
+
+    def _apply_window_size(self, area=None):
+        """Compact is a fixed square; large opens at the last size and can be resized."""
+        area = area or self._saved_screen_area()
+        if self._compact or not self._large_view_fits(area):
+            side = max(320, min(520, round((area.width() if area else 1920) * .2)))
+            self.setFixedSize(side, side)
+            return
+        size = self._large_size  # Read first: raising the minimum already resizes a compact window.
+        self.setMinimumSize(LARGE_MINIMUM)
+        self.setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX)
+        if area is not None:
+            size = size.boundedTo(area.size()).expandedTo(LARGE_MINIMUM)
+        self.resize(size)
+
+    def set_compact(self, compact):
+        """Switch between the desktop pot and the large view, keeping the nearest screen corner in place."""
+        screen = self.screen() or QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen else None
+        if not compact and not self._large_view_fits(area):
+            self.notify('이 화면은 크게 보기에 필요한 공간이 부족해요.', important=True)
+            return False
+        before = self.geometry()
+        self._compact = compact
+        self._apply_window_size(area)
+        if area is not None:
+            x = before.x() if before.center().x() < area.center().x() else before.right() - self.width() + 1
+            y = before.y() if before.center().y() < area.center().y() else before.bottom() - self.height() + 1
+            self.move(max(area.left(), min(x, area.right() - self.width() + 1)),
+                      max(area.top(), min(y, area.bottom() - self.height() + 1)))
+        self._save_view_state()
+        return True
+
+    def _sync_layout(self):
+        """Choose the layout from the actual size, so every size that can occur stays usable."""
+        large = self.width() >= LARGE_MINIMUM.width() and self.height() >= LARGE_MINIMUM.height()
+        if large:
+            self.flower.set_large_window(self.height())
+        else:
+            self.flower.set_window_side(min(self.width(), self.height()))
+        for edge in self._resize_edges:
+            edge.setVisible(large)
+            edge.place(self.width(), self.height())
+            edge.raise_()
+        if large == self._large_layout:
+            return
+        self._large_layout = large
+        self.pages.finish_transition()
+        if not large and self.pages.currentIndex() == CATALOG_PAGE:
+            self.pages.setCurrentIndex(SHOP_PAGE)
+        if not large and self._main_page == CATALOG_PAGE:
+            self._main_page = SHOP_PAGE
+        for widget in (self.heading, self.menu, self.brand):
+            widget.setVisible(large)
+        for widget in (self.title, self.previous_page, self.page_name, self.next_page):
+            widget.setVisible(not large)
+        for button in (self.wind_button, self.settings_button):
+            (self.top_tools if large else self.footer).addWidget(button)
+        (self.catalog_layout if large else self.shop_layout).insertWidget(
+            0 if large else self.shop_layout.count() - 1, self.locked_catalog)
+        self.view_button.setIcon(tool_icon('shrink' if large else 'expand', 18))
+        self.view_button.setAccessibleName('작게 보기' if large else '크게 보기')
+        self.view_button.setToolTip('바탕화면용 작은 화분으로 보기' if large else '크게 보기')
+        self.layout().setContentsMargins(*((18, 14, 18, 14) if large else (12, 10, 12, 10)))
+        self.layout().setSpacing(8 if large else 4)
+        self.controls_layout.setSpacing(8 if large else 4)
+        self.flower.scene = large
+        for button in (self.water_button, self.mist_button, self.fertilizer_button):
+            button.set_large(large)
+        for button in (self.plant_button, self.harvest_button):
+            button.setFixedHeight(44 if large else 32)
+        for button in (self.make_fertilizer_button, self.wind_button, self.settings_button):
+            button.setFixedHeight(40 if large and button is self.make_fertilizer_button else 32 if large else 28)
+        self.progress.setFixedHeight(10 if large else 6)
+        self.species_picker.setFixedHeight(104 if large else 76)
+        self.settings_title.setVisible(not large)
+        self.locked_catalog.title.setVisible(not large)
+        # Only visibility changes here: resizing must never advance the garden clock.
+        self.flower.setVisible(self.garden.planted or large)
+        self._sync_heading()
+        self._sync_inventory()
 
     def _set_style(self):
-        self.setStyleSheet('''
-            QWidget {background:#f7f1e5;color:#5b5142;font-size:13px;}
+        paper = f' url("{PAPER_TEXTURE.as_posix()}")' if PAPER_TEXTURE.is_file() else ''
+        self.setStyleSheet('QWidget {background:#f7f1e5' + paper + ''';color:#5b5142;font-size:13px;}
             QPushButton {background:#eee4d2;border:1px solid #d8cbb6;border-radius:5px;padding:6px;}
             QPushButton:hover {background:#e5dac3;border-color:#b09a78;}
             QPushButton:disabled {background:#f0eadd;color:#a69c89;border-color:#e2d9c9;}
@@ -248,10 +377,14 @@ class Window(QWidget):
             QLabel#title {font-size:15px;font-weight:600;color:#705a40;} QLabel#small {color:#80745e;font-size:11px;}
             QLabel#section {font-size:16px;font-weight:600;}
             QLabel#potTitle {font-weight:600;}
+            QLabel#brand {font-size:18px;font-weight:700;color:#4f6b47;}
+            QLabel#pageHeading {font-size:26px;font-weight:700;color:#4b4032;}
+            QLabel#wallet {font-size:14px;font-weight:600;color:#705a40;}
             QWidget#fertilizerTools {background:#eee7d7;border:1px solid #ded2bd;border-radius:5px;}
             QWidget#fertilizerTools QLabel {background:transparent;}
             QPushButton#primary {background:#657957;color:#fffaf0;border-color:#657957;}
             QPushButton#primary:hover {background:#526647;}
+            QPushButton#primary:disabled {background:#f0eadd;color:#a69c89;border-color:#e2d9c9;}
             QProgressBar {border:0;background:#e6decd;border-radius:3px;height:8px;text-align:center;}
             QProgressBar::chunk {background:#93a47b;border-radius:3px;}
             QSlider::groove:horizontal {height:5px;background:#e6decd;border-radius:2px;}
@@ -281,6 +414,10 @@ class Window(QWidget):
         self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.title.mousePressEvent = self.drag
         top.addWidget(self.title, 1)
+        self.brand = QLabel('개발자 · 테스트 정원' if self.demo else 'morning bloom')
+        self.brand.setObjectName('brand')
+        self.brand.mousePressEvent = self.drag
+        top.addWidget(self.brand, 1)
         self.previous_page = QPushButton('‹')
         self.previous_page.setFixedSize(26, 28)
         self.previous_page.setAccessibleName('이전 화면')
@@ -295,6 +432,14 @@ class Window(QWidget):
         self.next_page.setAccessibleName('다음 화면')
         self.next_page.clicked.connect(lambda: self.navigate(1))
         top.addWidget(self.next_page)
+        self.top_tools = QHBoxLayout()
+        self.top_tools.setSpacing(6)
+        top.addLayout(self.top_tools)
+        self.view_button = QPushButton()
+        self.view_button.setObjectName('quiet')
+        self.view_button.setFixedSize(28, 28)
+        self.view_button.clicked.connect(lambda: self.set_compact(self._large_layout))
+        top.addWidget(self.view_button)
         self.minimize_button = QPushButton('—')
         self.minimize_button.setObjectName('quiet')
         self.minimize_button.setFixedSize(28, 28)
@@ -309,6 +454,7 @@ class Window(QWidget):
         close.clicked.connect(self.close)
         top.addWidget(close)
         root.addLayout(top)
+        self._build_heading(root)
 
         self.pages = SlideStack()
         root.addWidget(self.pages, 1)
@@ -322,6 +468,7 @@ class Window(QWidget):
         self.collection_garden.layout().insertWidget(0, self.garden_style_button)
         self.pages.addWidget(self.collection_garden)
         self._build_settings_page()
+        self._build_catalog_page()
 
         welcome = '' if self.garden.tutorial_used else '첫 꽃은 첫 물주기 후 60초에 피어요.'
         self.message = QLabel()
@@ -331,7 +478,7 @@ class Window(QWidget):
         self.message.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.message.setObjectName('small')
 
-        footer = QHBoxLayout()
+        self.footer = footer = QHBoxLayout()
         footer_status = QWidget()
         self.footer_status = QStackedLayout(footer_status)
         self.footer_status.setContentsMargins(0, 0, 0, 0)
@@ -355,6 +502,10 @@ class Window(QWidget):
         self.settings_button.clicked.connect(self.toggle_settings_page)
         footer.addWidget(self.settings_button)
         root.addLayout(footer)
+        self.menu = MenuBar(((POT_PAGE, '화분', 'pot'), (GARDEN_PAGE, '정원', 'garden'),
+                             (SHOP_PAGE, '상점', 'shop'), (CATALOG_PAGE, '도감', 'book')))
+        self.menu.pageRequested.connect(self.open_page)
+        root.addWidget(self.menu)
         self.notify(self.store.notice or welcome, important=bool(self.store.notice))
         self.pages.currentChanged.connect(self._page_changed)
         self._page_changed(POT_PAGE)
@@ -364,6 +515,56 @@ class Window(QWidget):
             button.setIcon(chevron_icon(direction))
             button.setObjectName('navigationButton')
 
+    def _build_heading(self, root):
+        self.heading = QWidget()
+        row = QHBoxLayout(self.heading)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        self.page_heading = QLabel()
+        self.page_heading.setObjectName('pageHeading')
+        self.page_heading.setMinimumWidth(0)
+        self.page_heading.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.page_heading.mousePressEvent = self.drag
+        row.addWidget(self.page_heading, 1)
+        for name, label, sun in (('gold', '골드', False), ('sunlight', '햇빛', True)):
+            picture = QLabel()
+            picture.setPixmap(currency_icon(sun))
+            picture.setToolTip(label)
+            row.addWidget(picture)
+            value = QLabel()
+            value.setObjectName('wallet')
+            row.addWidget(value)
+            setattr(self, 'heading_' + name, value)
+            row.addSpacing(6)
+        root.addWidget(self.heading)
+
+    def _build_catalog_page(self):
+        page, self.catalog_layout = self._scrollable_page()
+        self.catalog_layout.setContentsMargins(0, 0, 8, 0)
+        self.catalog_layout.addStretch()
+        self.pages.addWidget(page)
+
+    def open_page(self, page):
+        current = self.pages.currentIndex()
+        order = list(self.menu.buttons)
+        forward = current not in order or order.index(page) >= order.index(current)
+        self.pages.slide_to(page, 1 if forward else -1)
+        self.menu.select(self.pages.currentIndex())
+
+    def _sync_heading(self):
+        garden, page = self.garden, self.pages.currentIndex()
+        if page == POT_PAGE:
+            name = garden.display_name
+            text = ('오늘은 무엇을 심을까요?' if not garden.planted else
+                    f"{with_particle(name, '이', '가')} 활짝 피었어요" if garden.bloomed else
+                    f"{with_particle(name, '을', '를')} 돌봐요")
+        else:
+            text = {SHOP_PAGE: '원예 상점', GARDEN_PAGE: '나의 작은 정원',
+                    CATALOG_PAGE: '나의 식물 도감', SETTINGS_PAGE: '환경 설정'}[page]
+        self.page_heading.setText(text)
+        self.heading_gold.setText(f'{garden.coins}G')
+        self.heading_sunlight.setText('∞' if self.test_sunlight else str(garden.sunlight))
+
     def _page_changed(self, index):
         if index != POT_PAGE:
             self._cancel_fertilizer_game()
@@ -372,16 +573,18 @@ class Window(QWidget):
         is_settings = index == SETTINGS_PAGE
         if not is_settings:
             self._main_page = index
-        self.page_name.setText('설정' if is_settings else MAIN_PAGE_NAMES[index])
+        self.menu.select(index)
+        self._sync_heading()
+        self.page_name.setText('설정' if is_settings else '도감' if index == CATALOG_PAGE else MAIN_PAGE_NAMES[index])
         self.previous_page.setEnabled(not is_settings)
         self.next_page.setEnabled(not is_settings)
         self.settings_button.setText('돌아가기' if is_settings else '설정')
-        if not is_settings:
+        if index < len(MAIN_PAGE_NAMES):
             self.previous_page.setToolTip(MAIN_PAGE_NAMES[(index - 1) % 3] + '으로 이동')
             self.next_page.setToolTip(MAIN_PAGE_NAMES[(index + 1) % 3] + '으로 이동')
 
     def navigate(self, direction):
-        if self.pages.currentIndex() == SETTINGS_PAGE:
+        if self.pages.currentIndex() not in range(len(MAIN_PAGE_NAMES)):
             return
         target = (self.pages.currentIndex() + direction) % len(MAIN_PAGE_NAMES)
         self.pages.slide_to(target, direction)
@@ -464,7 +667,7 @@ class Window(QWidget):
         controls = QWidget()
         controls.setMinimumWidth(0)
         controls.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        controls_layout = QVBoxLayout(controls)
+        self.controls_layout = controls_layout = QVBoxLayout(controls)
         controls_layout.setContentsMargins(0, 0, 0, 0)
         controls_layout.setSpacing(4)
         self.status = QLabel()
@@ -474,13 +677,13 @@ class Window(QWidget):
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         controls_layout.addWidget(self.status)
         row = QHBoxLayout()
-        self.water_button = QPushButton('물주기')
+        self.water_button = CareButton('물주기', 'water', '물주기')
         self.water_button.clicked.connect(lambda: self.care('water'))
         row.addWidget(self.water_button)
-        self.mist_button = QPushButton('분무')
+        self.mist_button = CareButton('분무', 'mist', '분무')
         self.mist_button.clicked.connect(self.open_mist_game)
         row.addWidget(self.mist_button)
-        self.fertilizer_button = QPushButton('비료 -10분')
+        self.fertilizer_button = CareButton('비료 -10분', 'fertilizer', '비료')
         self.fertilizer_button.clicked.connect(self.use_fertilizer)
         row.addWidget(self.fertilizer_button)
         controls_layout.addLayout(row)
@@ -504,6 +707,7 @@ class Window(QWidget):
         self.species_picker.selectionChanged.connect(self.refresh)
         controls_layout.addWidget(self.species_picker)
         self.plant_button = self.button(controls_layout, '씨앗 심기', self.plant_selected)
+        self.plant_button.setObjectName('primary')
 
         for button in (self.water_button, self.mist_button, self.fertilizer_button, self.plant_button):
             button.setFixedHeight(32)
@@ -547,9 +751,9 @@ class Window(QWidget):
         page, layout = self._scrollable_page()
         layout.setContentsMargins(8, 12, 8, 8)
         layout.setSpacing(12)
-        title = QLabel('환경 설정')
-        title.setObjectName('section')
-        layout.addWidget(title)
+        self.settings_title = QLabel('환경 설정')
+        self.settings_title.setObjectName('section')
+        layout.addWidget(self.settings_title)
         hint = QLabel('창 설정은 종료 후에도 그대로 유지됩니다.')
         hint.setObjectName('small')
         layout.addWidget(hint)
@@ -1167,6 +1371,7 @@ class Window(QWidget):
 
     def _build_shop_page(self):
         page, layout = self._scrollable_page()
+        self.shop_layout = layout
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
         wallet = QHBoxLayout()
@@ -1677,6 +1882,7 @@ class Window(QWidget):
         self.fast_forward_button.setEnabled(self.demo)
         title = '개발자 · 테스트 정원' if self.demo else '아침 한 송이'
         self.title.setText(title)
+        self.brand.setText(title if self.demo else 'morning bloom')
         self.setWindowTitle(title)
         self.developer_status.setText(
             f'테스트 저장 · 실제 시각보다 {format_duration(self.offset)} 앞섬'
@@ -1833,7 +2039,8 @@ class Window(QWidget):
         self.species_picker.setEnabled(not garden.planted and not garden.vacation)
         self.species_picker.setVisible(not garden.planted)
         self.plant_button.setVisible(not garden.planted)
-        self.flower.setVisible(garden.planted)
+        self.flower.setVisible(garden.planted or bool(self._large_layout))
+        self._sync_heading()
         self.progress.setVisible(garden.planted and not garden.mystery_hidden)
         self.remaining.setVisible(garden.planted)
         caring = garden.planted and not garden.bloomed
@@ -1911,11 +2118,9 @@ class Window(QWidget):
             '다음 보상까지 ' + format_duration(garden.reward_wait)
         )
         self.harvest_button.setEnabled(garden.bloomed)
+        self._sync_care_cards()
 
-        seed_total = sum(garden.seeds.values()) + len(garden.mystery_seeds)
-        self.inventory.setText(
-            f'{garden.coins}G · 햇빛 {garden.sunlight} · 씨앗 {seed_total} · 꽃 {len(garden.collection)}'
-        )
+        self._sync_inventory()
         seeds = ' / '.join(f'{PLANTS[key].name} {garden.seed_count(key)}' for key in REGULAR_PLANTS)
         seeds += f' / 랜덤 {len(garden.mystery_seeds)}'
         self.inventory.setToolTip(f'씨앗 {seeds} · 보관 꽃 {len(garden.collection)}')
@@ -2029,6 +2234,29 @@ class Window(QWidget):
         self.collection_garden.sync()
         self.flower.update()
 
+    def _sync_inventory(self):
+        garden = self.garden
+        seed_total = sum(garden.seeds.values()) + len(garden.mystery_seeds)
+        stock = f'씨앗 {seed_total} · 꽃 {len(garden.collection)}'
+        # The large heading already shows both currencies.
+        self.inventory.setText(stock if self._large_layout else f'{garden.coins}G · 햇빛 {garden.sunlight} · {stock}')
+
+    def _sync_care_cards(self):
+        """The large tool cards already show the tool's name, so describe only its state."""
+        garden = self.garden
+        repeated = garden.planted and garden.pot['ruleset_id'] == TYCOON_RULE and not garden.pot['is_tutorial']
+        for kind, button, minutes in (('water', self.water_button, 3), ('mist', self.mist_button, 1)):
+            state = garden.care_status(kind) if repeated else None
+            if state == 'ready':
+                detail = f'지금 가능 · -{minutes}분'
+            elif state == 'waiting':
+                wait = math.ceil(garden.pot[kind + '_wait'])
+                detail = f'다음까지 {wait // 60:02}:{wait % 60:02}'
+            else:
+                detail = ''
+            button.set_detail(detail)
+        self.fertilizer_button.set_detail(f'보유 {garden.fertilizer}개 · -10분')
+
     def _care_text(self):
         garden = self.garden
         if garden.bloomed:
@@ -2091,8 +2319,10 @@ class Window(QWidget):
         return True
 
     def resizeEvent(self, event):
-        if hasattr(self, 'flower'):
-            self.flower.set_window_side(min(self.width(), self.height()))
+        if hasattr(self, '_resize_edges'):
+            if not self._compact and self.minimumSize() == LARGE_MINIMUM:
+                self._large_size = self.size()
+            self._sync_layout()
         if hasattr(self, 'message'):
             self.notify(self._message_text, self._message_important)
         super().resizeEvent(event)
@@ -2181,6 +2411,7 @@ class Window(QWidget):
                     self._cancel_update('업데이트 종료 확인 실패 · 정원은 저장했고 게임을 유지합니다.')
                     self.update_client.refresh_timer.start()
                     return
+            self._save_view_state()
             self.update_client.stop()
             self.desktop.close()
             self.clock.stop()
